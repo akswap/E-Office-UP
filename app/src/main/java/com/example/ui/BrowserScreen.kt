@@ -107,12 +107,19 @@ fun BrowserScreen(
         addressText = currentUrl
     }
 
-    // Support back-key navigation through WebView history automatically
-    val canGoBackState = remember(currentUrl, isLoading) {
-        webViewRef?.canGoBack() ?: false
+    // Support Predictive Back navigation through dialogs and WebView history
+    val canGoBack by viewModel.canGoBack.collectAsState()
+    val canGoBackState = remember(currentUrl, isLoading, canGoBack) {
+        canGoBack || (webViewRef?.canGoBack() ?: false)
     }
-    androidx.activity.compose.BackHandler(enabled = canGoBackState) {
-        webViewRef?.goBack()
+    val canHandleBack = showSettingsSheet || showTabsDialog || canGoBackState
+    androidx.activity.compose.BackHandler(enabled = canHandleBack) {
+        when {
+            showSettingsSheet -> showSettingsSheet = false
+            showTabsDialog -> showTabsDialog = false
+            webViewRef?.canGoBack() == true -> webViewRef?.goBack()
+            else -> viewModel.goBack()
+        }
     }
 
     val isCurrentBookmarked = remember(bookmarks, currentUrl) {
@@ -347,7 +354,7 @@ fun BrowserScreen(
                     ) {
                     if (canGoBackState) {
                         IconButton(
-                            onClick = { webViewRef?.goBack() },
+                            onClick = { viewModel.goBack() },
                             modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
@@ -1281,6 +1288,12 @@ fun AboutTab() {
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color(0xFF1E3A8A)
+                )
+                Text(
+                    text = "✅ Android 17 (API 37) Ready • Predictive Back & Loopback Proxy",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF16A34A)
                 )
             }
         }

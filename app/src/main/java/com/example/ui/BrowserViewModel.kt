@@ -233,6 +233,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _isLoading = MutableStateFlow(true)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
+    private val _canGoBack = MutableStateFlow(false)
+    val canGoBack: StateFlow<Boolean> = _canGoBack.asStateFlow()
+
+    private val _canGoForward = MutableStateFlow(false)
+    val canGoForward: StateFlow<Boolean> = _canGoForward.asStateFlow()
+
+    fun updateNavigationState(canGoBack: Boolean, canGoForward: Boolean) {
+        _canGoBack.value = canGoBack
+        _canGoForward.value = canGoForward
+    }
+
     private val _isDesktopMode = MutableStateFlow(true)
     val isDesktopMode: StateFlow<Boolean> = _isDesktopMode.asStateFlow()
 

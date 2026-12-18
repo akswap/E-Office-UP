@@ -4,8 +4,11 @@ import android.util.Log
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class LocalProxyServer(
@@ -13,6 +16,7 @@ class LocalProxyServer(
     private val onLog: (String) -> Unit
 ) {
     private var serverSocket: ServerSocket? = null
+    private var executor: ExecutorService? = null
     var port: Int = 0
         private set
     @Volatile
@@ -21,19 +25,23 @@ class LocalProxyServer(
     fun start() {
         if (isRunning) return
         isRunning = true
+        executor = Executors.newCachedThreadPool()
         thread(name = "ProxyServer-Listen") {
             try {
                 // Bind to localhost securely
-                val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+                val s = ServerSocket(0, 128, InetAddress.getByName("127.0.0.1"))
                 serverSocket = s
                 port = s.localPort
                 Log.d("LocalProxyServer", "Started on 127.0.0.1:$port")
                 onLog("Proxy server started on port $port")
-                
+
                 while (isRunning) {
                     val clientSocket = s.accept()
-                    thread(name = "Proxy-Handler") {
-                        handleClient(clientSocket)
+                    val pool = executor
+                    if (pool != null && !pool.isShutdown) {
+                        pool.execute { handleClient(clientSocket) }
+                    } else {
+                        try { clientSocket.close() } catch (_: Exception) {}
                     }
                 }
             } catch (e: Exception) {
@@ -51,12 +59,42 @@ class LocalProxyServer(
             serverSocket?.close()
         } catch (_: Exception) {}
         serverSocket = null
+        try {
+            executor?.shutdownNow()
+        } catch (_: Exception) {}
+        executor = null
         onLog("Proxy server stopped")
     }
 
+    private fun parseHostAndPort(authority: String, defaultPort: Int): Pair<String, Int> {
+        val trimmed = authority.trim()
+        if (trimmed.startsWith("[")) {
+            val closeBracket = trimmed.indexOf(']')
+            if (closeBracket != -1) {
+                val host = trimmed.substring(1, closeBracket)
+                val portPart = if (closeBracket + 1 < trimmed.length && trimmed[closeBracket + 1] == ':') {
+                    trimmed.substring(closeBracket + 2).toIntOrNull() ?: defaultPort
+                } else {
+                    defaultPort
+                }
+                return host to portPart
+            }
+        }
+        val colonIdx = trimmed.lastIndexOf(':')
+        return if (colonIdx > 0) {
+            val host = trimmed.substring(0, colonIdx)
+            val port = trimmed.substring(colonIdx + 1).toIntOrNull() ?: defaultPort
+            host to port
+        } else {
+            trimmed to defaultPort
+        }
+    }
+
     private fun handleClient(clientSocket: Socket) {
+        var targetSocket: Socket? = null
         try {
             clientSocket.soTimeout = 30000
+            clientSocket.tcpNoDelay = true
             val input = clientSocket.getInputStream()
             val output = clientSocket.getOutputStream()
 
@@ -71,11 +109,15 @@ class LocalProxyServer(
 
             if (method.equals("CONNECT", ignoreCase = true)) {
                 // HTTPS CONNECT Tunneling
-                val hostPortParts = requestUrl.split(":")
-                val host = hostPortParts[0]
-                val targetPort = if (hostPortParts.size > 1) hostPortParts[1].toInt() else 443
+                val (host, targetPort) = parseHostAndPort(requestUrl, 443)
 
-                // Resolve hostname with our custom DNS map!
+                // Consume remaining headers of CONNECT request from client first
+                while (true) {
+                    val line = readLine(input)
+                    if (line.isNullOrEmpty()) break
+                }
+
+                // Resolve hostname with our custom DNS map
                 val mappedIp = getHostIp(host)
                 val targetAddress = if (!mappedIp.isNullOrEmpty()) {
                     onLog("⚡ [Proxy CONNECT] $host:$targetPort ➔ Mapped to $mappedIp")
@@ -85,32 +127,34 @@ class LocalProxyServer(
                     InetAddress.getByName(host)
                 }
 
-                // Connect to target server
-                val targetSocket = Socket(targetAddress, targetPort)
-                targetSocket.soTimeout = 30000
-
-                // Consume remaining headers of CONNECT request from client
-                while (true) {
-                    val line = readLine(input)
-                    if (line.isNullOrEmpty()) break // empty line (\r\n) means headers done
-                }
+                // Connect to target server with bounded connect timeout
+                val target = Socket()
+                target.connect(InetSocketAddress(targetAddress, targetPort), 15000)
+                target.tcpNoDelay = true
+                // Allow long-lived HTTP/2, SSE, and WebSocket streams over CONNECT without premature 30s drops
+                target.soTimeout = 0
+                clientSocket.soTimeout = 0
+                targetSocket = target
 
                 // Send success response to client (WebView)
                 val response = "HTTP/1.1 200 Connection Established\r\n\r\n"
                 output.write(response.toByteArray(Charsets.UTF_8))
                 output.flush()
 
-                // Tunnel bytes asynchronously in both directions
-                val clientToTarget = thread {
-                    bridgeStream(input, targetSocket.getOutputStream())
+                // Tunnel bytes asynchronously in both directions with proper half-close
+                val pool = executor
+                val t1 = pool?.submit {
+                    bridgeStream(input, target.getOutputStream()) {
+                        try { target.shutdownOutput() } catch (_: Exception) {}
+                    }
                 }
-                val targetToClient = thread {
-                    bridgeStream(targetSocket.getInputStream(), output)
+                val t2 = pool?.submit {
+                    bridgeStream(target.getInputStream(), output) {
+                        try { clientSocket.shutdownOutput() } catch (_: Exception) {}
+                    }
                 }
-
-                clientToTarget.join()
-                targetToClient.join()
-                try { targetSocket.close() } catch (_: Exception) {}
+                t1?.get()
+                t2?.get()
             } else {
                 // Plaintext HTTP Proxying
                 var host = ""
@@ -122,10 +166,10 @@ class LocalProxyServer(
                     val slashIdx = uriStr.indexOf('/')
                     val hostPortStr = if (slashIdx != -1) uriStr.substring(0, slashIdx) else uriStr
                     pathAndQuery = if (slashIdx != -1) uriStr.substring(slashIdx) else "/"
-                    
-                    val hostPortParts = hostPortStr.split(":")
-                    host = hostPortParts[0]
-                    targetPort = if (hostPortParts.size > 1) hostPortParts[1].toInt() else 80
+
+                    val parsed = parseHostAndPort(hostPortStr, 80)
+                    host = parsed.first
+                    targetPort = parsed.second
                 }
 
                 // Read remaining headers, extracting Host and Content-Length
@@ -137,10 +181,10 @@ class LocalProxyServer(
                     headers.add(line)
                     if (line.startsWith("Host:", ignoreCase = true)) {
                         val hostVal = line.substring(5).trim()
-                        val hostValParts = hostVal.split(":")
                         if (host.isEmpty()) {
-                            host = hostValParts[0]
-                            targetPort = if (hostValParts.size > 1) hostValParts[1].toInt() else 80
+                            val parsed = parseHostAndPort(hostVal, 80)
+                            host = parsed.first
+                            targetPort = parsed.second
                         }
                     }
                     if (line.startsWith("Content-Length:", ignoreCase = true)) {
@@ -160,43 +204,59 @@ class LocalProxyServer(
                     InetAddress.getByName(host)
                 }
 
-                val targetSocket = Socket(targetAddress, targetPort)
-                targetSocket.soTimeout = 30000
+                val target = Socket()
+                target.connect(InetSocketAddress(targetAddress, targetPort), 15000)
+                target.tcpNoDelay = true
+                target.soTimeout = 60000
+                clientSocket.soTimeout = 60000
+                targetSocket = target
 
-                val targetOutput = targetSocket.getOutputStream()
-                val targetInput = targetSocket.getInputStream()
+                val targetOutput = target.getOutputStream()
+                val targetInput = target.getInputStream()
 
                 // Forward request headers & any body
                 val newFirstLine = "$method $pathAndQuery HTTP/1.1\r\n"
                 targetOutput.write(newFirstLine.toByteArray(Charsets.UTF_8))
                 for (header in headers) {
-                    targetOutput.write("$header\r\n".toByteArray(Charsets.UTF_8))
+                    if (!header.startsWith("Proxy-Connection:", ignoreCase = true)) {
+                        targetOutput.write("$header\r\n".toByteArray(Charsets.UTF_8))
+                    }
                 }
                 targetOutput.write("\r\n".toByteArray(Charsets.UTF_8))
                 targetOutput.flush()
 
                 if (contentLength > 0) {
-                    val postBuffer = ByteArray(contentLength)
-                    var readTotal = 0
-                    while (readTotal < contentLength) {
-                        val r = input.read(postBuffer, readTotal, contentLength - readTotal)
+                    val postBuffer = ByteArray(8192)
+                    var remaining = contentLength
+                    while (remaining > 0) {
+                        val toRead = minOf(postBuffer.size, remaining)
+                        val r = input.read(postBuffer, 0, toRead)
                         if (r == -1) break
-                        readTotal += r
+                        targetOutput.write(postBuffer, 0, r)
+                        remaining -= r
                     }
-                    targetOutput.write(postBuffer, 0, readTotal)
                     targetOutput.flush()
                 }
 
                 // Tunnel downstream
-                val clientToTarget = thread { bridgeStream(input, targetOutput) }
-                val targetToClient = thread { bridgeStream(targetInput, output) }
-                clientToTarget.join()
-                targetToClient.join()
-                try { targetSocket.close() } catch (_: Exception) {}
+                val pool = executor
+                val t1 = pool?.submit {
+                    bridgeStream(input, targetOutput) {
+                        try { target.shutdownOutput() } catch (_: Exception) {}
+                    }
+                }
+                val t2 = pool?.submit {
+                    bridgeStream(targetInput, output) {
+                        try { clientSocket.shutdownOutput() } catch (_: Exception) {}
+                    }
+                }
+                t1?.get()
+                t2?.get()
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             // handle error gracefully
         } finally {
+            try { targetSocket?.close() } catch (_: Exception) {}
             try { clientSocket.close() } catch (_: Exception) {}
         }
     }
@@ -220,14 +280,17 @@ class LocalProxyServer(
         return if (bos.size() > 0) String(bos.toByteArray(), Charsets.UTF_8) else null
     }
 
-    private fun bridgeStream(input: InputStream, output: OutputStream) {
-        val buffer = ByteArray(8192)
+    private fun bridgeStream(input: InputStream, output: OutputStream, onEof: () -> Unit) {
+        val buffer = ByteArray(16384)
         try {
             var bytesRead: Int
             while (input.read(buffer).also { bytesRead = it } != -1) {
                 output.write(buffer, 0, bytesRead)
                 output.flush()
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        } finally {
+            onEof()
+        }
     }
 }

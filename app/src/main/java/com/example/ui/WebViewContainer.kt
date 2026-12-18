@@ -1,15 +1,35 @@
 package com.example.ui
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.net.http.SslError
+import android.os.Build
+import android.os.Message
 import android.view.ViewGroup
 import android.webkit.*
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.flow.collectLatest
 import androidx.webkit.WebViewFeature
 import androidx.webkit.WebViewCompat
@@ -36,6 +56,7 @@ fun WebViewContainer(
             androidx.compose.foundation.layout.Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(if (isSelected) 1f else 0f)
                     .graphicsLayer {
                         alpha = if (isSelected) 1f else 0f
                         translationX = if (isSelected) 0f else 99999f
@@ -73,6 +94,10 @@ fun WebViewContainer(
         if (currentActiveWebView != null) {
             onWebViewCreated(currentActiveWebView)
             viewModel.updateUrl(currentActiveWebView.url ?: "")
+            viewModel.updateNavigationState(
+                canGoBack = currentActiveWebView.canGoBack(),
+                canGoForward = currentActiveWebView.canGoForward()
+            )
         }
     }
 }
@@ -92,6 +117,46 @@ fun TabWebView(
     onTitleChanged: (String) -> Unit
 ) {
     var webViewInstance by remember { mutableStateOf<WebView?>(null) }
+    val popupStack = remember { mutableStateListOf<WebView>() }
+    val activePopup = popupStack.lastOrNull()
+    var popupTitle by remember { mutableStateOf("e-Office Window") }
+    var popupUrl by remember { mutableStateOf("") }
+    var lastAppliedDesktopMode by remember { mutableStateOf<Boolean?>(null) }
+
+    val currentIsSelected by rememberUpdatedState(isSelected)
+    val currentIsDesktopMode by rememberUpdatedState(isDesktopMode)
+    val currentBypassSsl by rememberUpdatedState(bypassSsl)
+
+    var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = pendingFileCallback
+        pendingFileCallback = null
+        if (callback != null) {
+            val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+            callback.onReceiveValue(uris)
+        }
+    }
+
+    fun closePopupWindow(target: WebView? = null) {
+        val toClose = target ?: popupStack.lastOrNull() ?: return
+        popupStack.remove(toClose)
+        val topRemaining = popupStack.lastOrNull()
+        popupTitle = topRemaining?.title?.takeIf { it.isNotBlank() } ?: "e-Office Window"
+        popupUrl = topRemaining?.url ?: ""
+        try {
+            (toClose.parent as? ViewGroup)?.removeView(toClose)
+            toClose.stopLoading()
+            toClose.destroy()
+        } catch (_: Exception) {}
+    }
+
+    fun closeAllPopups() {
+        while (popupStack.isNotEmpty()) {
+            closePopupWindow(popupStack.last())
+        }
+    }
 
     if (isPrivate) {
         DisposableEffect(tabId) {
@@ -108,14 +173,32 @@ fun TabWebView(
         }
     }
 
+    DisposableEffect(tabId) {
+        onDispose {
+            closeAllPopups()
+        }
+    }
+
+    BackHandler(enabled = currentIsSelected && activePopup != null) {
+        val popup = popupStack.lastOrNull()
+        if (popup != null && popup.canGoBack()) {
+            popup.goBack()
+        } else {
+            closePopupWindow(popup)
+        }
+    }
+
     LaunchedEffect(viewModel.commands, isSelected) {
         if (isSelected) {
             viewModel.commands.collectLatest { command ->
-                webViewInstance?.let { webView ->
+                val activeTarget = popupStack.lastOrNull() ?: webViewInstance
+                activeTarget?.let { webView ->
                     when (command) {
                         is BrowserCommand.GoBack -> {
                             if (webView.canGoBack()) {
                                 webView.goBack()
+                            } else if (popupStack.isNotEmpty()) {
+                                closePopupWindow()
                             } else {
                                 viewModel.addLog("ℹ️ Cannot go back: start of history reached")
                             }
@@ -128,10 +211,12 @@ fun TabWebView(
                             }
                         }
                         is BrowserCommand.Reload -> {
+                            // Clear stale HTTP disk cache on manual reload (preserves cookies & session) so updated e-File chunks load cleanly
+                            try { webView.clearCache(true) } catch (_: Exception) {}
                             webView.reload()
                         }
                         is BrowserCommand.Print -> {
-                            val activity = webView.context as? android.app.Activity
+                            val activity = webView.context as? Activity
                             activity?.runOnUiThread {
                                 try {
                                     val printManager = webView.context.getSystemService(android.content.Context.PRINT_SERVICE) as? android.print.PrintManager
@@ -149,7 +234,12 @@ fun TabWebView(
                             }
                         }
                         is BrowserCommand.LoadUrl -> {
-                            loadWebViewUrl(webView, command.url, isDesktopMode)
+                            if (popupStack.isNotEmpty()) {
+                                closeAllPopups()
+                            }
+                            webViewInstance?.let { mainWv ->
+                                loadWebViewUrl(mainWv, command.url, currentIsDesktopMode)
+                            }
                         }
                     }
                 }
@@ -158,157 +248,240 @@ fun TabWebView(
     }
 
     LaunchedEffect(isDesktopMode, webViewInstance) {
-        webViewInstance?.let { webView ->
+        val webView = webViewInstance ?: return@LaunchedEffect
+        if (lastAppliedDesktopMode == null) {
+            lastAppliedDesktopMode = isDesktopMode
+            return@LaunchedEffect
+        }
+        if (lastAppliedDesktopMode != isDesktopMode) {
+            lastAppliedDesktopMode = isDesktopMode
             applyWebViewSettings(webView, isDesktopMode, webView.url)
+            popupStack.forEach { popup ->
+                applyWebViewSettings(popup, isDesktopMode, popup.url)
+                if (popup.url != null) popup.reload()
+            }
             if (webView.url != null) {
                 webView.reload()
             }
         }
     }
 
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { context ->
-            WebView(context).apply {
-                if (isPrivate && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-                    try {
-                        WebViewCompat.setProfile(this, "PrivateProfile_$tabId")
-                    } catch (e: Exception) {
-                        // ignore
-                    }
-                }
-                webViewInstance = this
-                onWebViewCreated(this)
-                
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+    fun configureWebViewCommon(
+        targetWebView: WebView,
+        isPopup: Boolean
+    ) {
+        targetWebView.apply {
+            if (isPrivate && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                try {
+                    WebViewCompat.setProfile(this, "PrivateProfile_$tabId")
+                } catch (_: Exception) {}
+            }
 
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = true
-                settings.allowContentAccess = true
-                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                
-                // --- Speed & Performance Optimizations ---
-                if (isPrivate) {
-                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                    settings.databaseEnabled = false
-                    settings.savePassword = false
-                    settings.saveFormData = false
-                } else {
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    settings.databaseEnabled = true
-                }
-                settings.loadsImagesAutomatically = true
-                settings.offscreenPreRaster = true // Pre-renders elements off-screen for instantly smooth scrolling
-                setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null) // Forces full hardware rendering pipeline
-                // ----------------------------------------
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
 
-                applyWebViewSettings(this, isDesktopMode, initialUrl)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = true
+            settings.allowContentAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = true
+            settings.mediaPlaybackRequiresUserGesture = false
 
-                if (isPrivate) {
-                    settings.savePassword = false
-                    settings.saveFormData = false
-                }
+            if (isPrivate) {
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                settings.databaseEnabled = false
+                settings.savePassword = false
+                settings.saveFormData = false
+            } else {
+                settings.cacheMode = WebSettings.LOAD_DEFAULT
+                settings.databaseEnabled = true
+            }
+            settings.loadsImagesAutomatically = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                settings.offscreenPreRaster = true
+            }
 
-                webViewClient = object : WebViewClient() {
-                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                        super.onPageStarted(view, url, favicon)
-                        view?.let { wv ->
-                            applyWebViewSettings(wv, isDesktopMode, url)
-                            
-                            // Trigger background JVM pre-warming of government hostnames to bypass DNS/handshake latency
-                            if (url != null && (url.contains("districts.upeoffice.gov.in") || url.contains("parichay.nic.in"))) {
-                                viewModel.prewarmGovernmentPortals()
-                            }
+            applyWebViewSettings(this, currentIsDesktopMode, if (isPopup) null else initialUrl)
+
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.setAcceptCookie(true)
+            cookieManager.setAcceptThirdPartyCookies(this, true)
+
+            webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    view?.let { wv ->
+                        applyWebViewSettings(wv, viewModel.isDesktopMode.value, url)
+                        if (url != null && (url.contains("districts.upeoffice.gov.in") || url.contains("parichay.nic.in"))) {
+                            viewModel.prewarmGovernmentPortals()
                         }
-                        if (isSelected) {
+                    }
+                    if (isPopup) {
+                        url?.let { popupUrl = it }
+                    } else {
+                        if (currentIsSelected) {
                             viewModel.updateLoading(true)
                         }
                         url?.let {
                             onUrlChanged(it)
-                            if (isSelected) {
+                            if (currentIsSelected) {
                                 viewModel.updateUrl(it)
                             }
                         }
                     }
+                }
 
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        super.onPageFinished(view, url)
-                        if (isSelected) {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (isPopup) {
+                        if (view != null) {
+                            val title = view.title
+                            if (!title.isNullOrBlank()) popupTitle = title
+                            url?.let { popupUrl = it }
+                            val isDesktop = viewModel.isDesktopMode.value
+                            view.evaluateJavascript(getInjectionJs(isDesktop, view.context), null)
+                        }
+                    } else {
+                        if (currentIsSelected) {
                             viewModel.updateLoading(false)
                             viewModel.updateProgress(100)
+                            if (view != null) {
+                                viewModel.updateNavigationState(
+                                    canGoBack = view.canGoBack(),
+                                    canGoForward = view.canGoForward()
+                                )
+                            }
                         }
                         if (url != null && view != null) {
                             val title = view.title ?: url
                             onUrlChanged(url)
                             onTitleChanged(title)
-                            if (isSelected) {
+                            if (currentIsSelected) {
                                 viewModel.updateUrl(url)
                             }
                             if (!isPrivate) {
                                 viewModel.addHistoryEntry(title, url)
                             }
-                            
-                            val currentUrl = view?.url ?: ""
+
+                            val currentUrl = view.url ?: ""
                             val isIncognitoUrl = isIncognitoLandingPage(currentUrl)
                             val isDesktop = if (isIncognitoUrl) false else viewModel.isDesktopMode.value
-                            view.evaluateJavascript(getInjectionJs(isDesktop), null)
-                        }
-                    }
-
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        return false
-                    }
-
-                    override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                        if (bypassSsl) {
-                            viewModel.addLog("🔒 [SSL Bypassed] Bypassing certificate warning for: ${error?.url}")
-                            handler?.proceed()
-                        } else {
-                            viewModel.addLog("🚨 [SSL Handshake Warning] Blocked untrusted certificate. Feel free to enable 'Bypass SSL' in Settings to load.")
-                            super.onReceivedSslError(view, handler, error)
-                        }
-                    }
-
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: WebResourceError?
-                    ) {
-                        super.onReceivedError(view, request, error)
-                        val urlStr = request?.url?.toString() ?: ""
-                        if (request?.isForMainFrame == true) {
-                            viewModel.addLog("❌ Load Error: ${error?.description} on $urlStr")
-                            if (isSelected) {
-                                viewModel.updateLoading(false)
-                            }
+                            view.evaluateJavascript(getInjectionJs(isDesktop, view.context), null)
                         }
                     }
                 }
 
-                webChromeClient = object : WebChromeClient() {
-                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                        super.onProgressChanged(view, newProgress)
-                        if (isSelected) {
-                            viewModel.updateProgress(newProgress)
-                            if (newProgress >= 100) {
-                                viewModel.updateLoading(false)
-                            }
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!isPopup && currentIsSelected && view != null) {
+                        viewModel.updateNavigationState(
+                            canGoBack = view.canGoBack(),
+                            canGoForward = view.canGoForward()
+                        )
+                    } else if (isPopup && url != null) {
+                        popupUrl = url
+                    }
+                }
+
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val reqUrl = request?.url?.toString() ?: return false
+                    val lower = reqUrl.lowercase()
+                    if (lower.startsWith("http://") || lower.startsWith("https://") ||
+                        lower.startsWith("about:") || lower.startsWith("javascript:") ||
+                        lower.startsWith("data:") || lower.startsWith("blob:")
+                    ) {
+                        return false
+                    }
+                    // Gracefully handle external schemes (mailto:, tel:, intent:, eoffsigner:) without ERR_UNKNOWN_URL_SCHEME
+                    return try {
+                        val intent = if (lower.startsWith("intent://")) {
+                            Intent.parseUri(reqUrl, Intent.URI_INTENT_SCHEME)
+                        } else {
+                            Intent(Intent.ACTION_VIEW, Uri.parse(reqUrl))
                         }
-                        if (newProgress > 45 && view != null) {
-                            val currentUrl = view?.url ?: ""
-                            val isIncognitoUrl = isIncognitoLandingPage(currentUrl)
-                            val isDesktop = if (isIncognitoUrl) false else viewModel.isDesktopMode.value
-                            view.evaluateJavascript(getInjectionJs(isDesktop), null)
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        view?.context?.startActivity(intent)
+                        true
+                    } catch (_: Exception) {
+                        viewModel.addLog("ℹ️ Handled unsupported scheme: $reqUrl")
+                        true
+                    }
+                }
+
+                override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                    if (viewModel.bypassSsl.value || currentBypassSsl) {
+                        viewModel.addLog("🔒 [SSL Bypassed] Bypassing certificate warning for: ${error?.url}")
+                        handler?.proceed()
+                    } else {
+                        viewModel.addLog("🚨 [SSL Handshake Warning] Blocked untrusted certificate. Enable 'Bypass SSL' in Settings to load.")
+                        super.onReceivedSslError(view, handler, error)
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    val urlStr = request?.url?.toString() ?: ""
+                    if (request?.isForMainFrame == true) {
+                        viewModel.addLog("❌ Load Error: ${error?.description} on $urlStr")
+                        if (!isPopup && currentIsSelected) {
+                            viewModel.updateLoading(false)
                         }
                     }
+                }
 
-                    override fun onReceivedTitle(view: WebView?, title: String?) {
-                        super.onReceivedTitle(view, title)
-                        if (title != null && !title.startsWith("http", ignoreCase = true)) {
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request?.isForMainFrame == true) {
+                        viewModel.addLog("⚠️ HTTP ${errorResponse?.statusCode} on ${request.url}")
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                    viewModel.addLog("🔄 WebView renderer restarted (crashed=${detail?.didCrash() == true}); reloading page...")
+                    if (isPopup) {
+                        closePopupWindow(view)
+                    } else {
+                        view?.reload()
+                    }
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    super.onProgressChanged(view, newProgress)
+                    if (!isPopup && currentIsSelected) {
+                        viewModel.updateProgress(newProgress)
+                        if (newProgress >= 100) {
+                            viewModel.updateLoading(false)
+                        }
+                    }
+                    if (newProgress >= 85 && view != null) {
+                        val currentUrl = view.url ?: ""
+                        val isIncognitoUrl = isIncognitoLandingPage(currentUrl)
+                        val isDesktop = if (isIncognitoUrl) false else viewModel.isDesktopMode.value
+                        view.evaluateJavascript(getInjectionJs(isDesktop, view.context), null)
+                    }
+                }
+
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    super.onReceivedTitle(view, title)
+                    if (title != null && !title.startsWith("http", ignoreCase = true)) {
+                        if (isPopup) {
+                            popupTitle = title
+                        } else {
                             val currentUrl = view?.url ?: ""
                             onTitleChanged(title)
                             if (currentUrl.isNotEmpty() && !isPrivate) {
@@ -318,69 +491,231 @@ fun TabWebView(
                     }
                 }
 
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.setAcceptCookie(true)
-                cookieManager.setAcceptThirdPartyCookies(this, true)
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val parentContext = view?.context ?: return false
+                    val childWebView = WebView(parentContext)
+                    configureWebViewCommon(childWebView, isPopup = true)
+                    popupTitle = "e-File / Portal Window"
+                    popupUrl = ""
+                    popupStack.add(childWebView)
+                    transport.webView = childWebView
+                    resultMsg.sendToTarget()
+                    viewModel.addLog("🪟 Opened e-Office popup window (#${popupStack.size}, window.opener preserved)")
+                    return true
+                }
 
-                setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
-                    if (url.startsWith("blob:", ignoreCase = true) || url.startsWith("data:", ignoreCase = true)) {
-                        val guessedName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
-                        val escapedUrl = url.replace("'", "\\'")
-                        val escapedName = (guessedName ?: "document.pdf").replace("'", "\\'")
-                        val escapedMime = (mimetype ?: "application/pdf").replace("'", "\\'")
-                        val js = """
-                            (function() {
-                                var url = '$escapedUrl';
-                                var filename = '$escapedName';
-                                var mime = '$escapedMime';
-                                if (url.startsWith('data:')) {
-                                    if (window.AndroidPrint) {
-                                        window.AndroidPrint.downloadBase64(url, filename, mime);
-                                    }
-                                } else {
-                                    try {
-                                        var xhr = new XMLHttpRequest();
-                                        xhr.open('GET', url, true);
-                                        xhr.responseType = 'blob';
-                                        xhr.onload = function() {
-                                            if (this.status === 200) {
-                                                var reader = new FileReader();
-                                                reader.onloadend = function() {
-                                                    if (window.AndroidPrint) {
-                                                        window.AndroidPrint.downloadBase64(reader.result, filename, mime || this.response.type);
-                                                    }
-                                                };
-                                                reader.readAsDataURL(this.response);
-                                            }
-                                        };
-                                        xhr.onerror = function() {
-                                            console.error("XHR blob load error");
-                                        };
-                                        xhr.send();
-                                    } catch(e) {
-                                        console.error("XHR trigger error: " + e.message);
-                                    }
-                                }
-                            })();
-                        """.trimIndent()
-                        evaluateJavascript(js, null)
-                    } else {
-                        viewModel.startDownload(url, userAgent, contentDisposition, mimetype, contentLength)
+                override fun onCloseWindow(window: WebView?) {
+                    if (window != null && popupStack.contains(window)) {
+                        closePopupWindow(window)
+                        viewModel.addLog("❎ Closed popup window")
                     }
                 }
 
-                addJavascriptInterface(WebAppInterface(context, this, viewModel), "AndroidPrint")
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    pendingFileCallback?.onReceiveValue(null)
+                    pendingFileCallback = filePathCallback
+                    return try {
+                        val intent = fileChooserParams?.createIntent()
+                            ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                            }
+                        filePickerLauncher.launch(intent)
+                        true
+                    } catch (e: Exception) {
+                        pendingFileCallback = null
+                        filePathCallback?.onReceiveValue(null)
+                        viewModel.addLog("❌ File chooser error: ${e.localizedMessage}")
+                        false
+                    }
+                }
 
-                loadWebViewUrl(this, initialUrl, isDesktopMode)
+                override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                    if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        viewModel.addLog("🐛 [JS Error] ${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})")
+                    }
+                    return super.onConsoleMessage(consoleMessage)
+                }
             }
-        },
-        update = {
-            // Updated via LaunchedEffect elements
+
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
+                if (url.startsWith("blob:", ignoreCase = true) || url.startsWith("data:", ignoreCase = true)) {
+                    val guessedName = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                    val escapedUrl = url.replace("'", "\\'")
+                    val escapedName = (guessedName ?: "document.pdf").replace("'", "\\'")
+                    val escapedMime = (mimetype ?: "application/pdf").replace("'", "\\'")
+                    val js = """
+                        (function() {
+                            var url = '$escapedUrl';
+                            var filename = '$escapedName';
+                            var mime = '$escapedMime';
+                            if (url.startsWith('data:')) {
+                                if (window.AndroidPrint) {
+                                    window.AndroidPrint.downloadBase64(url, filename, mime);
+                                }
+                            } else {
+                                try {
+                                    var xhr = new XMLHttpRequest();
+                                    xhr.open('GET', url, true);
+                                    xhr.responseType = 'blob';
+                                    xhr.onload = function() {
+                                        if (this.status === 200) {
+                                            var reader = new FileReader();
+                                            reader.onloadend = function() {
+                                                if (window.AndroidPrint) {
+                                                    window.AndroidPrint.downloadBase64(reader.result, filename, mime || this.response.type);
+                                                }
+                                            };
+                                            reader.readAsDataURL(this.response);
+                                        }
+                                    };
+                                    xhr.onerror = function() {
+                                        console.error("XHR blob load error");
+                                    };
+                                    xhr.send();
+                                } catch(e) {
+                                    console.error("XHR trigger error: " + e.message);
+                                }
+                            }
+                        })();
+                    """.trimIndent()
+                    evaluateJavascript(js, null)
+                } else {
+                    viewModel.startDownload(url, userAgent, contentDisposition, mimetype, contentLength)
+                }
+            }
+
+            addJavascriptInterface(WebAppInterface(context, this, viewModel), "AndroidPrint")
         }
-    )
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    webViewInstance = this
+                    onWebViewCreated(this)
+                    configureWebViewCommon(this, isPopup = false)
+                    loadWebViewUrl(this, initialUrl, currentIsDesktopMode)
+                }
+            },
+            update = {
+                // Updated via LaunchedEffect elements
+            }
+        )
+
+        // Overlay multi-window / e-File popup WebView while keeping window.opener alive
+        if (activePopup != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surface)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    tonalElevation = 2.dp
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = {
+                                if (activePopup.canGoBack()) {
+                                    activePopup.goBack()
+                                } else {
+                                    closePopupWindow(activePopup)
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back in Popup"
+                            )
+                        }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp)
+                        ) {
+                            Text(
+                                text = popupTitle,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (popupUrl.isNotEmpty()) {
+                                Text(
+                                    text = popupUrl,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        IconButton(onClick = {
+                            try { activePopup.clearCache(true) } catch (_: Exception) {}
+                            activePopup.reload()
+                        }) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Reload Popup"
+                            )
+                        }
+                        IconButton(onClick = { closePopupWindow(activePopup) }) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close Popup"
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider()
+                key(activePopup) {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        factory = {
+                            (activePopup.parent as? ViewGroup)?.removeView(activePopup)
+                            activePopup
+                        }
+                    )
+                }
+            }
+        }
+    }
 }
 
-private fun getInjectionJs(isDesktop: Boolean): String {
+private fun getDesktopUserAgent(context: android.content.Context): String {
+    val chromeVersion = try {
+        val defaultUa = WebSettings.getDefaultUserAgent(context)
+        val match = Regex("""Chrome/(\d+\.\d+\.\d+\.\d+)""").find(defaultUa)
+        match?.groupValues?.get(1) ?: "136.0.0.0"
+    } catch (_: Exception) {
+        "136.0.0.0"
+    }
+    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
+}
+
+private fun getInjectionJs(isDesktop: Boolean, context: android.content.Context): String {
+    val desktopUa = getDesktopUserAgent(context)
     val viewportValue = if (isDesktop) {
         "width=1280, initial-scale=0.35, minimum-scale=0.1, maximum-scale=5.0, user-scalable=yes"
     } else {
@@ -389,35 +724,9 @@ private fun getInjectionJs(isDesktop: Boolean): String {
     val desktopOverrideJs = if (isDesktop) {
         """
         try {
-            Object.defineProperty(navigator, 'platform', { get: function() { return 'Win32'; } });
-            Object.defineProperty(navigator, 'userAgent', { get: function() { return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'; } });
-            Object.defineProperty(navigator, 'maxTouchPoints', { get: function() { return 1; } });
-        } catch(e){}
-        
-        try {
-            Object.defineProperty(window, 'orientation', { get: function() { return 90; } });
-        } catch(e){}
-        
-        try {
-            if (window.screen) {
-                Object.defineProperty(window.screen, 'width', { get: function() { return 1280; } });
-                Object.defineProperty(window.screen, 'height', { get: function() { return 800; } });
-                Object.defineProperty(window.screen, 'availWidth', { get: function() { return 1280; } });
-                Object.defineProperty(window.screen, 'availHeight', { get: function() { return 800; } });
-                
-                if (!window.screen.orientation) {
-                    window.screen.orientation = {};
-                }
-                Object.defineProperty(window.screen.orientation, 'angle', { get: function() { return 90; } });
-                Object.defineProperty(window.screen.orientation, 'type', { get: function() { return 'landscape-primary'; } });
-            }
-        } catch(e){}
-        
-        try {
-            Object.defineProperty(window, 'innerWidth', { get: function() { return 1280; } });
-            Object.defineProperty(window, 'innerHeight', { get: function() { return 800; } });
-            Object.defineProperty(window, 'outerWidth', { get: function() { return 1280; } });
-            Object.defineProperty(window, 'outerHeight', { get: function() { return 800; } });
+            Object.defineProperty(navigator, 'platform', { configurable: true, get: function() { return 'Win32'; } });
+            Object.defineProperty(navigator, 'userAgent', { configurable: true, get: function() { return '$desktopUa'; } });
+            Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, get: function() { return 0; } });
         } catch(e){}
         """.trimIndent()
     } else {
@@ -429,8 +738,6 @@ private fun getInjectionJs(isDesktop: Boolean): String {
                 window.print = function() {
                     if (window.AndroidPrint) {
                         window.AndroidPrint.printPage();
-                    } else {
-                        console.log("Android print interface is not registered.");
                     }
                 };
             } catch(e){}
@@ -495,101 +802,105 @@ private fun getInjectionJs(isDesktop: Boolean): String {
                 return false;
             }
 
-            // Universal Click Listener to catch hidden element anchor clicks & dynamic PDF blobs
-            try {
-                document.addEventListener('click', function(e) {
-                    var el = e.target;
-                    while (el && el.tagName !== 'A') {
-                        el = el.parentNode;
-                    }
-                    if (el && el.tagName === 'A') {
-                        var href = el.getAttribute('href') || '';
-                        var downloadName = el.getAttribute('download');
-                        if (downloadName !== null || href.startsWith('blob:') || href.startsWith('data:')) {
-                            if (href.startsWith('blob:') || href.startsWith('data:')) {
-                                if (dispatchBlobOrData(href, downloadName, '')) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
+            // Guard listener & periodic blocker check so they register only once per page lifecycle
+            if (!window._eofficeHooksInstalled) {
+                window._eofficeHooksInstalled = true;
+
+                try {
+                    document.addEventListener('click', function(e) {
+                        var el = e.target;
+                        while (el && el.tagName !== 'A') {
+                            el = el.parentNode;
+                        }
+                        if (el && el.tagName === 'A') {
+                            var href = el.getAttribute('href') || '';
+                            var downloadName = el.getAttribute('download');
+                            if (downloadName !== null || href.startsWith('blob:') || href.startsWith('data:')) {
+                                if (href.startsWith('blob:') || href.startsWith('data:')) {
+                                    if (dispatchBlobOrData(href, downloadName, '')) {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                    }
                                 }
                             }
                         }
-                    }
-                }, true);
-            } catch(e){}
-
-            var metas = document.getElementsByTagName('meta');
-            var found = false;
-            var val = '$viewportValue';
-            for (var i = 0; i < metas.length; i++) {
-                if (metas[i].getAttribute('name') === 'viewport') {
-                    metas[i].setAttribute('content', val);
-                    found = true;
-                }
-            }
-            if (!found) {
-                var meta = document.createElement('meta');
-                meta.name = 'viewport';
-                meta.content = val;
-                var heads = document.getElementsByTagName('head');
-                if (heads.length > 0) {
-                    heads[0].appendChild(meta);
-                }
-            }
-            
-            $desktopOverrideJs
-
-            function hideLandscapeBlockers() {
-                var blockers = document.querySelectorAll(
-                    'div[id*="landscape" i], div[class*="landscape" i], ' +
-                    'div[id*="orientation" i], div[class*="orientation" i], ' +
-                    'section[id*="landscape" i], section[class*="landscape" i], ' +
-                    '#portrait-only, .portrait-only, #landscape-blocker, #landscape-warning, .landscape-warning, ' +
-                    'div[style*="z-index"][style*="landscape" i], div[style*="z-index"][style*="orientation" i]'
-                );
-                for (var i = 0; i < blockers.length; i++) {
-                    blockers[i].style.setProperty('display', 'none', 'important');
-                    blockers[i].style.setProperty('visibility', 'hidden', 'important');
-                    blockers[i].style.setProperty('opacity', '0', 'important');
-                    blockers[i].style.setProperty('pointer-events', 'none', 'important');
-                }
-
-                var divs = document.getElementsByTagName('div');
-                for (var j = 0; j < divs.length; j++) {
-                    var el = divs[j];
-                    if (el && el.innerText && el.children.length < 5) {
-                        var txt = el.innerText.toLowerCase();
-                        if ((txt.includes('landscape mode') || txt.includes('landscape orientation') || txt.includes('use landscape')) && 
-                            !txt.includes('e-office') && !txt.includes('government') && el.offsetWidth > 0) {
-                            el.style.setProperty('display', 'none', 'important');
-                            el.style.setProperty('visibility', 'hidden', 'important');
-                        }
-                    }
-                }
-                
-                if (document.body) {
-                    document.body.style.setProperty('overflow', 'auto', 'important');
-                    document.body.style.setProperty('display', 'block', 'important');
-                    document.body.style.setProperty('visibility', 'visible', 'important');
-                }
-                if (document.documentElement) {
-                    document.documentElement.style.setProperty('overflow', 'auto', 'important');
-                }
-            }
-
-            try {
-                hideLandscapeBlockers();
-            } catch(e){}
-
-            var attempts = 0;
-            var intervalId = setInterval(function() {
-                attempts++;
-                try {
-                    hideLandscapeBlockers();
+                    }, true);
                 } catch(e){}
-                if (attempts > 12) {
-                    clearInterval(intervalId);
+
+                function hideLandscapeBlockers() {
+                    try {
+                        var explicitBlockers = document.querySelectorAll(
+                            '#portrait-only, .portrait-only, #landscape-blocker, #landscape-warning, .landscape-warning'
+                        );
+                        for (var i = 0; i < explicitBlockers.length; i++) {
+                            explicitBlockers[i].style.setProperty('display', 'none', 'important');
+                        }
+
+                        var divs = document.getElementsByTagName('div');
+                        for (var j = 0; j < divs.length; j++) {
+                            var el = divs[j];
+                            if (!el || el.children.length > 4) continue;
+                            if (el.querySelector('app-root, router-outlet, iframe, canvas, form, input, table')) continue;
+                            var txt = (el.innerText || '').trim().toLowerCase();
+                            if (txt.length > 0 && txt.length < 220) {
+                                if (txt.includes('use landscape') || txt.includes('landscape mode') || txt.includes('rotate your device') || txt.includes('please rotate')) {
+                                    var style = window.getComputedStyle(el);
+                                    if (style.position === 'fixed' || style.position === 'absolute') {
+                                        el.style.setProperty('display', 'none', 'important');
+                                    }
+                                }
+                            }
+                        }
+
+                        // Only restore body visibility if explicitly hidden by a portrait blocker
+                        if (document.body) {
+                            var bodyStyle = window.getComputedStyle(document.body);
+                            if (bodyStyle.display === 'none') {
+                                document.body.style.setProperty('display', 'block', 'important');
+                            }
+                            if (bodyStyle.visibility === 'hidden') {
+                                document.body.style.setProperty('visibility', 'visible', 'important');
+                            }
+                        }
+                    } catch(e){}
                 }
-            }, 500);
+
+                hideLandscapeBlockers();
+                var attempts = 0;
+                var intervalId = setInterval(function() {
+                    attempts++;
+                    hideLandscapeBlockers();
+                    if (attempts > 10) {
+                        clearInterval(intervalId);
+                    }
+                }, 600);
+            }
+
+            // Update viewport only if not already configured by desktop meta
+            try {
+                var metas = document.getElementsByTagName('meta');
+                var found = false;
+                var val = '$viewportValue';
+                for (var i = 0; i < metas.length; i++) {
+                    if (metas[i].getAttribute('name') === 'viewport') {
+                        if (metas[i].getAttribute('content') !== val) {
+                            metas[i].setAttribute('content', val);
+                        }
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    var meta = document.createElement('meta');
+                    meta.name = 'viewport';
+                    meta.content = val;
+                    var heads = document.getElementsByTagName('head');
+                    if (heads.length > 0) {
+                        heads[0].appendChild(meta);
+                    }
+                }
+            } catch(e){}
+
+            $desktopOverrideJs
         })();
     """.trimIndent()
 }
@@ -597,11 +908,10 @@ private fun getInjectionJs(isDesktop: Boolean): String {
 fun getSanitizedMobileUserAgent(context: android.content.Context): String {
     return try {
         val defaultUa = WebSettings.getDefaultUserAgent(context)
-        // Strip "; wv" and "Version/4.0 " which cause Google and YouTube to block login (disallowed_useragent)
+        // Strip "; wv" and "Version/4.0 " which cause portals to treat WebView as restricted
         defaultUa.replace("; wv", "").replace("Version/4.0 ", "")
     } catch (e: Exception) {
-        // Fallback to high-fidelity standard Mobile Chrome UA if default retrieval fails
-        "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
     }
 }
 
@@ -694,13 +1004,12 @@ private fun applyWebViewSettings(webView: WebView, isDesktopMode: Boolean, url: 
     val settings = webView.settings
     val isIncognitoUrl = isIncognitoLandingPage(url)
 
+    settings.useWideViewPort = true
     if (isDesktopMode && !isIncognitoUrl) {
-        settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        settings.useWideViewPort = true
+        settings.userAgentString = getDesktopUserAgent(webView.context)
         settings.loadWithOverviewMode = true
     } else {
         settings.userAgentString = getSanitizedMobileUserAgent(webView.context)
-        settings.useWideViewPort = false
         settings.loadWithOverviewMode = false
     }
     settings.setSupportZoom(true)
